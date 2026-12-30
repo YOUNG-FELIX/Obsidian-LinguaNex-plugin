@@ -111,14 +111,23 @@ export default class LinguaNexPlugin extends Plugin {
 	private pdfHandler: PdfSelectionHandler;
 	private resourcesByDict = new Map<string, DictResources>();
 	private reloading = false;
+	private dictsLoaded = false;
+	private dictLoadPromise: Promise<void> | null = null;
+	private fbarInitTimer: number | null = null;
 
 	async onload(): Promise<void> {
 		await this.loadSettings();
 		// 调试模式：日志仅内存，开启时记录关键路径，关闭即清空
 		setDebugLogging(this.settings.debug?.panel === true);
-		// 生词本存放在 vault 内固定目录，便于 Obsidian Sync / Git 同步；旧插件目录作为一次性搬迁来源
+		// 生词本存放在 vault 内固定目录（懒建目录 + 内存缓存，不阻塞启动）
 		this.vocab = new VocabStore(this.app.vault, VOCAB_ROOT, this.manifest.dir ?? "");
-		await this.vocab.ensureBase();
+		const vocabPrefix = `${VOCAB_ROOT}/vocab/`;
+		const onVocabExternalChange = (f: { path?: string } | null) => {
+			if (f?.path?.startsWith(vocabPrefix)) this.vocab.invalidate();
+		};
+		this.registerEvent(this.app.vault.on("modify", onVocabExternalChange));
+		this.registerEvent(this.app.vault.on("delete", onVocabExternalChange));
+		this.registerEvent(this.app.vault.on("rename", onVocabExternalChange));
 
 		this.pdfHandler = new PdfSelectionHandler(this);
 		this.pdfHandler.register();
@@ -233,22 +242,25 @@ export default class LinguaNexPlugin extends Plugin {
 		// Esc 关闭已迁移到 LookupPanel（capture 阶段，焦点在 CM6/iframe 也生效）
 		this.addSettingTab(new LinguaNexSettingTab(this.app, this));
 
-		// 选中功能条：抽屉保持懒创建；功能条启动 5s 后再创建实例并注册选区监听，
-		// 既避开移动端启动首帧闪烁，又保证监听必然生效（不再依赖选中事件触发创建）
-		window.setTimeout(() => {
-			this.ensureFbar();
-			// 创建后同步一次开关状态（此前只在这里设置过一次，设置页改动后从不回传）
-			this.applyFeatureBarState();
-			this.registerDomEvent(document, "selectionchange", () => {
-				this.ensureFbar().onSelectionChanged();
-			});
-		}, 5000);
-
-		// 启动时自动加载已启用词典
-		void this.reloadDictionaries();
+		// 选中功能条：等工作区布局稳定后再延迟 800ms 绑定选区监听，既零阻塞启动首帧，又无需干等 5s
+		this.app.workspace.onLayoutReady(() => {
+			this.fbarInitTimer = window.setTimeout(() => {
+				this.fbarInitTimer = null;
+				this.ensureFbar();
+				this.applyFeatureBarState();
+				this.registerDomEvent(document, "selectionchange", () => {
+					this.ensureFbar().onSelectionChanged();
+				});
+			}, 800);
+		});
+		// 词典改为真正按需懒加载：启动阶段 0 磁盘读取、0 词典解压，首次查词/打开词典管理时毫秒级载入
 	}
 
 	onunload(): void {
+		if (this.fbarInitTimer != null) {
+			window.clearTimeout(this.fbarInitTimer);
+			this.fbarInitTimer = null;
+		}
 		this.pdfHandler.unregister();
 		this.panel?.dispose();
 		this.fbar?.dispose();
@@ -256,6 +268,10 @@ export default class LinguaNexPlugin extends Plugin {
 		this.toast.hideAll();
 		for (const r of this.resourcesByDict.values()) r.dispose();
 		this.resourcesByDict.clear();
+		for (const m of this.loadedDicts) m.dispose();
+		this.loadedDicts = [];
+		this.dictsLoaded = false;
+		this.dictLoadPromise = null;
 	}
 
 	/**
@@ -460,7 +476,17 @@ export default class LinguaNexPlugin extends Plugin {
 		);
 	}
 
-	/** 按配置加载/卸载词典与配套资源（防重入：加载期间重复调用直接忽略） */
+	/** 按需懒加载入口：并发调用共享同一个加载 Promise；已加载则 0ms 直接返回 */
+	async ensureDictionariesLoaded(): Promise<void> {
+		if (this.dictsLoaded) return;
+		if (this.dictLoadPromise) return this.dictLoadPromise;
+		this.dictLoadPromise = this.reloadDictionaries().finally(() => {
+			this.dictLoadPromise = null;
+		});
+		return this.dictLoadPromise;
+	}
+
+	/** 按配置加载/卸载词典与配套资源（并发载入 + 防重入） */
 	async reloadDictionaries(): Promise<void> {
 		if (this.reloading) return;
 		this.reloading = true;
@@ -474,50 +500,67 @@ export default class LinguaNexPlugin extends Plugin {
 				.filter((d) => d.enabled)
 				.sort((a, b) => b.priority - a.priority);
 
-			for (const d of enabled) {
-				try {
-					const mdict = new LinguaNexMdict(d.path, d.mddPath, d.name);
-					await mdict.load(this.app.vault);
-					this.loadedDicts.push(mdict);
-
-					const dir = dirOf(d.path);
-					const scans = await scanDir(this.app.vault, dir);
-					const scan = scans.find((r) => r.mdxPath === d.path);
-					if (scan) {
-						const res = await DictResources.load(
-							this.app.vault,
-							dir,
-							scan.resourceFiles,
-						);
-						this.resourcesByDict.set(d.path, res);
-					}
-				} catch (e: any) {
-					this.toast.show(
-						`LinguaNex 加载词典失败：${d.name}（${e?.message ?? "未知错误"}）。可尝试停用后重新启用，或重启 Obsidian`,
-						{ key: `lx-dict-load-${d.path}`, duration: 5000 },
-					);
+			// 按目录缓存 scanDir 结果，避免同目录多本词典重复扫描
+			const dirScanCache = new Map<string, Promise<ScanResult[]>>();
+			const getDirScan = (dir: string): Promise<ScanResult[]> => {
+				let p = dirScanCache.get(dir);
+				if (!p) {
+					p = scanDir(this.app.vault, dir);
+					dirScanCache.set(dir, p);
 				}
+				return p;
+			};
+
+			const results = await Promise.all(
+				enabled.map(async (d) => {
+					try {
+						const mdict = new LinguaNexMdict(d.path, d.mddPath, d.name);
+						const dir = dirOf(d.path);
+						const [, scans] = await Promise.all([
+							mdict.load(this.app.vault),
+							getDirScan(dir),
+						]);
+						const scan = scans.find((r) => r.mdxPath === d.path);
+						const res = scan
+							? await DictResources.load(this.app.vault, dir, scan.resourceFiles)
+							: null;
+						return { d, mdict, res };
+					} catch (e: any) {
+						this.toast.show(
+							`LinguaNex 加载词典失败：${d.name}（${e?.message ?? "未知错误"}）。可尝试停用后重新启用，或重启 Obsidian`,
+							{ key: `lx-dict-load-${d.path}`, duration: 5000 },
+						);
+						return null;
+					}
+				}),
+			);
+
+			for (const item of results) {
+				if (!item) continue;
+				this.loadedDicts.push(item.mdict);
+				if (item.res) this.resourcesByDict.set(item.d.path, item.res);
 			}
+			this.dictsLoaded = true;
 			this.refreshSources();
 		} finally {
 			this.reloading = false;
 		}
 	}
 
-	/** 重建查词源列表（本地词典 + 在线词典 + AI）：在线源与本地词典在同一列表统一按 priority 排序 */
+	/** 重建查词源列表（本地词典 + 在线词典 + AI）：支持词典懒加载前即刻展示全部 Tab */
 	refreshSources(): void {
 		const sources: LookupSource[] = [];
-		for (const d of this.loadedDicts) {
-			const item = this.settings.dictionaries.find(
-				(x) => x.path === d.dictPath,
-			);
+		const loadedByPath = new Map(this.loadedDicts.map((d) => [d.dictPath, d]));
+		for (const item of this.settings.dictionaries) {
+			if (!item.enabled) continue;
+			const d = loadedByPath.get(item.path);
 			sources.push({
-				id: d.dictPath,
+				id: item.path,
 				// 优先文件短名（header.title 可能超长，只在无短名时兜底）
-				name: d.displayName || baseName(d.dictPath) || d.info.header?.title || "词典",
+				name: d?.displayName || item.name || baseName(item.path) || d?.info.header?.title || "词典",
 				mdict: d,
-				resources: this.resourcesByDict.get(d.dictPath),
-				priority: item?.priority ?? 0,
+				resources: d ? this.resourcesByDict.get(d.dictPath) : undefined,
+				priority: item.priority ?? 0,
 			});
 		}
 		// 在线词典并入同一列表：与本地词典一起按 priority 降序（默认 0 = 末位，可 ↑ 上移）
@@ -640,8 +683,9 @@ export default class LinguaNexPlugin extends Plugin {
 	/** 发音：mdd 音频（可关）→ 有道兜底（英/美可选）→ Free Dictionary 兜底（英/美可选）→ TTS */
 	async speakWord(word: string): Promise<void> {
 		const audio = this.settings.audio;
-		// 1) 本地 mdd 音频
-		if (audio.localEnabled) {
+		// 1) 本地 mdd 音频（懒加载词典后再查）
+		if (audio.localEnabled && this.settings.dictionaries.some((d) => d.enabled)) {
+			await this.ensureDictionariesLoaded();
 			for (const d of this.loadedDicts) {
 				const r = d.lookup(word);
 				if (r?.definition != null) {
@@ -721,30 +765,22 @@ export default class LinguaNexPlugin extends Plugin {
 		return { added: res.added, failed: res.failed, skipped: res.skipped };
 	}
 
-	/** 欧路 → 本地 手动同步（设置页调用）：把欧路词导入默认生词本，返回统计 */
+	/** 欧路 → 本地 手动同步（设置页调用）：批量合并入默认生词本（仅落盘一次），返回统计 */
 	async syncEudicToLocalManual(): Promise<{ imported: number; skipped: number }> {
 		const res = await this.eudicService.syncEudicToLocal();
 		const book = this.settings.vocab.defaultBook;
 		const books = await this.vocab.books();
 		if (!books.includes(book)) await this.vocab.createBook(book);
-		const existing = (await this.vocab.entries(book)).map((e) => e.word.toLowerCase());
-		let imported = 0;
-		let skipped = 0;
-		for (const w of res.words) {
-			if (existing.includes(w.toLowerCase())) {
-				skipped++;
-				continue;
-			}
-			await this.vocab.add(book, {
-				word: w,
-				dictId: "__eudic__",
-				definition: undefined,
-				addedAt: Date.now(),
-				reviewCount: 0,
-			});
-			imported++;
-		}
-		return { imported, skipped };
+		const now = Date.now();
+		const batch = res.words.map((w) => ({
+			word: w,
+			dictId: "__eudic__",
+			definition: undefined,
+			addedAt: now,
+			reviewCount: 0,
+		}));
+		const { added, skipped } = await this.vocab.addBatch(book, batch);
+		return { imported: added, skipped };
 	}
 
 	/** 判断单词是否已收藏到默认生词本（供收藏星标激活态显示） */

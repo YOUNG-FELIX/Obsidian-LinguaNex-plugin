@@ -7,8 +7,6 @@ Object.defineProperty(exports, "__esModule", {
 });
 exports["default"] = void 0;
 
-var _toConsumableArray2 = _interopRequireDefault(require("@babel/runtime/helpers/toConsumableArray"));
-
 var _classCallCheck2 = _interopRequireDefault(require("@babel/runtime/helpers/classCallCheck"));
 
 var _createClass2 = _interopRequireDefault(require("@babel/runtime/helpers/createClass"));
@@ -39,10 +37,6 @@ var _bufferToArraybuffer = _interopRequireDefault(require("../polyfills/to-array
 var _common = _interopRequireDefault(require("./common"));
 
 var _lzoWrapper = _interopRequireDefault(require("./lzo-wrapper"));
-
-var _wordBuffer = require("./wordBuffer");
-
-var _utils = _interopRequireDefault(require("./utils"));
 
 /// <reference path="../typings/MdictBase.d.ts">
 // 不使用第三方，直接使用 v8 自带 TextDecoder，降低内存占用
@@ -81,6 +75,9 @@ var MDictBase = /*#__PURE__*/function () {
     this.fname = fname; // the dictionary file decrypt pass code
     var sourceOpt = config && config.source || 'fs';
     this._buffer = null; // 内存源支持: 传入 Buffer/ArrayBuffer 时不再走 fs
+    this._fd = null;     // 桌面端复用只读文件句柄，避免每次 lookup openSync/closeSync
+    this._kbCache = new Map(); // LRU 缓存已解压 KeyBlock（最多 16 块）
+    this._rbCache = new Map(); // LRU 缓存已解压 RecordBlock（最多 8 块）
     if (sourceOpt === 'buffer' && config.fileBuffer) {
       this._buffer = Buffer.isBuffer(config.fileBuffer)
         ? config.fileBuffer
@@ -132,27 +129,9 @@ var MDictBase = /*#__PURE__*/function () {
     // --------------------------
 
 
-    this._keyBlockStartOffset = 0;
-    this._keyBlockEndOffset = 0;
-
-    if (this.ext === 'mdx') {
-      _utils["default"].consoleMem('pre buffer: ');
-
-      this.keyList = []; // decodeKeyBlock method is very slow, avoid invoke dirctly
-      // this method will return the whole words list of the dictionaries file, this is very slow 
-      // operation, and you should do this background, or concurrently.
-      // NOTE: this method is wrapped by method medict.RangeWords();
-
-      _utils["default"].measureTime('decodeKeyBlock', this._decodeKeyBlock.bind(this), true); // this._decodeKeyBlock(true);
-
-
-      _utils["default"].measureTime('_keyToBuffer', this._keyToBuffer.bind(this));
-
-      _utils["default"].consoleMem('after buffer: ');
-
-      console.log('file: ', this.fname);
-      console.log('entris: ', this.keyHeader.entriesNum);
-    } // -------------------------
+    this._keyBlockStartOffset = this._keyBlockInfoEndOffset;
+    this._keyBlockEndOffset = this._keyBlockStartOffset + this.keyHeader.keyBlocksTotalSize;
+    this.keyList = []; // 仅按需懒解析，不再在构造期全量解压所有 KeyBlock // -------------------------
     // dict record header section
     // --------------------------
 
@@ -653,22 +632,26 @@ var MDictBase = /*#__PURE__*/function () {
       this._keyBlockEndOffset = this._keyBlockStartOffset + this.keyHeader.keyBlocksTotalSize;
 
       if (keep) {
-        this.keyList = key_list; // console.log('keep: ', keep)
-        // console.log(key_list)
-
-        debugger;
+        this.keyList = key_list;
+        return key_list;
       } else {
         return key_list;
       }
     }
     /**
-     * decode key block by key block id (from key info list)
+     * decode key block by key block id (from key info list) — 带 16 块 LRU 缓存
      * @param {*} kbid key block id
      */
 
   }, {
     key: "_decodeKeyBlockByKBID",
     value: function _decodeKeyBlockByKBID(kbid) {
+      if (this._kbCache && this._kbCache.has(kbid)) {
+        var cached = this._kbCache.get(kbid);
+        this._kbCache.delete(kbid);
+        this._kbCache.set(kbid, cached);
+        return cached;
+      }
       this._keyBlockStartOffset = this._keyBlockInfoEndOffset;
       var compSize = this.keyBlockInfoList[kbid].keyBlockCompSize;
       var decompSize = this.keyBlockInfoList[kbid].keyBlockDecompSize;
@@ -678,94 +661,66 @@ var MDictBase = /*#__PURE__*/function () {
 
       var start = 0;
       var end = compSize;
-      var kbCompType = new _bl["default"](kbCompBuff.slice(start, start + 4)); // TODO 4 bytes adler32 checksum
-      // # 4 bytes : adler checksum of decompressed key block
-      // adler32 = unpack('>I', key_block_compressed[start + 4:start + 8])[0]
-
+      var c0 = kbCompBuff[0], c1 = kbCompBuff[1], c2 = kbCompBuff[2], c3 = kbCompBuff[3];
       var key_block;
 
-      if (kbCompType.toString('hex') == '00000000') {
-        key_block = kbCompBuff.slice(start + 8, end);
-      } else if (kbCompType.toString('hex') == '01000000') {
-        // # decompress key block
+      if (c0 === 0 && c1 === 0 && c2 === 0 && c3 === 0) {
+        key_block = kbCompBuff.subarray ? kbCompBuff.subarray(start + 8, end) : kbCompBuff.slice(start + 8, end);
+      } else if (c0 === 1 && c1 === 0 && c2 === 0 && c3 === 0) {
         var header = new ArrayBuffer([0xf0, decompSize]);
-
         var keyBlock = _lzoWrapper["default"].decompress(_common["default"].appendBuffer(header, kbCompBuff.slice(start + 8, end)), decompSize, 1308672);
-
         key_block = (0, _bufferToArraybuffer["default"])(keyBlock).slice(keyBlock.byteOffset, keyBlock.byteOffset + keyBlock.byteLength);
-      } else if (kbCompType.toString('hex') === '02000000') {
-        // decompress key block
-        key_block = _pako["default"].inflate(toU8(kbCompBuff.slice(start + 8, end))); // extract one single key block into a key list
-        // notice that adler32 returns signed value
-        // TODO compare with privious word
-        // assert(adler32 == zlib.adler32(key_block) & 0xffffffff)
+      } else if (c0 === 2 && c1 === 0 && c2 === 0 && c3 === 0) {
+        key_block = _pako["default"].inflate(toU8(kbCompBuff.subarray ? kbCompBuff.subarray(start + 8, end) : kbCompBuff.slice(start + 8, end)));
       } else {
-        throw Error("cannot determine the compress type: ".concat(kbCompType.toString('hex')));
+        throw Error("cannot determine the compress type: " + new _bl["default"](kbCompBuff.slice(start, start + 4)).toString('hex'));
       }
 
-      var splitedKey = this._splitKeyBlock(new _bl["default"](key_block), true);
-
+      var splitedKey = this._splitKeyBlock(toU8(key_block), true);
+      if (this._kbCache) {
+        if (this._kbCache.size >= 16) {
+          var oldest = this._kbCache.keys().next().value;
+          this._kbCache.delete(oldest);
+        }
+        this._kbCache.set(kbid, splitedKey);
+      }
       return splitedKey;
     }
     /**
      * STEP 6. split keys from key block
-     * split key from key block buffer
-     * @param {Buffer} keyBlock key block buffer
+     * split key from key block buffer (direct Uint8Array indexing, zero BufferList overhead)
+     * @param {Uint8Array|Buffer} keyBlock key block buffer
      */
 
   }, {
     key: "_splitKeyBlock",
     value: function _splitKeyBlock(keyBlock, needList) {
-      var delimiter;
-      var width;
-
-      if (this._encoding == 'UTF-16' || this.ext == 'mdd') {
-        delimiter = '0000';
-        width = 2;
-      } else {
-        delimiter = '00';
-        width = 1;
-      }
-
+      var u8 = keyBlock instanceof Uint8Array ? keyBlock : toU8(keyBlock.slice ? keyBlock.slice(0) : keyBlock);
+      var width = (this._encoding == 'UTF-16' || this.ext == 'mdd') ? 2 : 1;
+      var numWidth = this._numWidth;
       var keyList = [];
       var keyCount = 0;
       var keyStartIndex = 0;
-      var keyEndIndex = 0;
+      var len = u8.length;
 
-      while (keyStartIndex < keyBlock.length) {
-        // # the corresponding record's offset in record block
-        // 0.2656s
-        var recordStartOffset = _common["default"].readNumber(keyBlock.slice(keyStartIndex, keyStartIndex + this._numWidth), this._numFmt); // 0.2746s
-        // const recordStartOffset = common.readNumber2(
-        //   keyBlock, keyStartIndex, this._numFmt
-        // );
-        // # key text ends with '\x00'
+      while (keyStartIndex < len) {
+        var recordStartOffset = _common["default"].readNumber(u8.subarray(keyStartIndex, keyStartIndex + numWidth), this._numFmt);
+        var i = keyStartIndex + numWidth;
+        var keyEndIndex = len;
 
-
-        var i = keyStartIndex + this._numWidth;
-
-        while (i < keyBlock.length) {
-          // delimiter = '0' 
-          if (width === 1 && keyBlock.get(i) == 0 || // delimiter = '00'
-          width === 2 && keyBlock.get(i) == 0 && keyBlock.get(i + 1) == 0) {
-            //// the method below was very slow, depreate
-            // if (
-            //   new BufferList(keyBlock.slice(i, i + width)).toString('hex') ==
-            //   delimiter
-            // ) {
-            keyEndIndex = i;
-            break;
+        if (width === 1) {
+          while (i < len) {
+            if (u8[i] === 0) { keyEndIndex = i; break; }
+            i++;
           }
+        } else {
+          while (i + 1 < len) {
+            if (u8[i] === 0 && u8[i + 1] === 0) { keyEndIndex = i; break; }
+            i += 2;
+          }
+        }
 
-          i += width;
-        } // const keyText = this._decoder.decode(
-        //   keyBlock.slice(keyStartIndex + this._numWidth, keyEndIndex)
-        // );
-        // need trim
-
-
-        var keyText = this._decoder.decode(keyBlock.slice(keyStartIndex + this._numWidth, keyEndIndex)).trim();
-
+        var keyText = this._decoder.decode(u8.subarray(keyStartIndex + numWidth, keyEndIndex)).trim();
         keyStartIndex = keyEndIndex + width;
         keyCount++;
 
@@ -1048,72 +1003,70 @@ var MDictBase = /*#__PURE__*/function () {
 
   }, {
     key: "_decodeRecordBlockByRBID",
-    value: function _decodeRecordBlockByRBID(rbid, keyText, start, nextStart) {
-      // decode record block by record block id
+    value: function _decodeRecordBlockByRBID(rbid, keyText, start, nextStart, returnRaw) {
       this._recordBlockStartOffset = this._recordInfoEndOffset;
-      var compSize = this.recordBlockInfoList[rbid].compSize;
-      var decompSize = this.recordBlockInfoList[rbid].decompSize;
-      var compAccumulator = this.recordBlockInfoList[rbid].compAccumulator;
-      var decompAccumulator = this.recordBlockInfoList[rbid].decompAccumulator;
-      var startOffset = compAccumulator + this._recordBlockStartOffset;
+      var info = this.recordBlockInfoList[rbid];
+      var compSize = info.compSize;
+      var decompSize = info.decompSize;
+      var compAccumulator = info.compAccumulator;
+      var decompAccumulator = info.decompAccumulator;
 
-      var rbCompBuff = this._readBuffer(startOffset, compSize); // 4 bytes: compression type
-
-
-      var rbCompType = new _bl["default"](rbCompBuff.slice(0, 4)); // record_block stores the final record data
-
-      var recordBlock; // TODO: igore adler32 offset
-      // Note: here ignore the checksum part
-      // bytes: adler32 checksum of decompressed record block
-      // adler32 = unpack('>I', record_block_compressed[4:8])[0]
-
-      if (rbCompType.toString('hex') === '00000000') {
-        recordBlock = rbCompBuff.slice(8, rbCompBuff.length);
+      var recordBlock;
+      if (this._rbCache && this._rbCache.has(rbid)) {
+        recordBlock = this._rbCache.get(rbid);
+        this._rbCache.delete(rbid);
+        this._rbCache.set(rbid, recordBlock);
       } else {
-        // --------------
-        // decrypt
-        // --------------
-        var blockBufDecrypted = null; // if encrypt type == 1, the record block was encrypted
+        var startOffset = compAccumulator + this._recordBlockStartOffset;
+        var rbCompBuff = this._readBuffer(startOffset, compSize);
+        var c0 = rbCompBuff[0], c1 = rbCompBuff[1], c2 = rbCompBuff[2], c3 = rbCompBuff[3];
+        var rawBlock;
 
-        if (this._encrypt === 1
-        /* || (this.ext == "mdd" && this._encrypt === 2 ) */
-        ) {
-            // const passkey = new Uint8Array(8);
-            // record_block_compressed.copy(passkey, 0, 4, 8);
-            // passkey.set([0x95, 0x36, 0x00, 0x00], 4); // key part 2: fixed data
+        if (c0 === 0 && c1 === 0 && c2 === 0 && c3 === 0) {
+          rawBlock = rbCompBuff.subarray ? rbCompBuff.subarray(8, rbCompBuff.length) : rbCompBuff.slice(8, rbCompBuff.length);
+        } else {
+          var blockBufDecrypted = null;
+          if (this._encrypt === 1) {
             blockBufDecrypted = _common["default"].mdxDecrypt(rbCompBuff);
           } else {
-          blockBufDecrypted = rbCompBuff.slice(8, rbCompBuff.length);
-        } // --------------
-        // decompress
-        // --------------
+            blockBufDecrypted = rbCompBuff.subarray ? rbCompBuff.subarray(8, rbCompBuff.length) : rbCompBuff.slice(8, rbCompBuff.length);
+          }
 
+          if (c0 === 1 && c1 === 0 && c2 === 0 && c3 === 0) {
+            var header = new ArrayBuffer([0xf0, decompSize]);
+            rawBlock = _lzoWrapper["default"].decompress(_common["default"].appendBuffer(header, blockBufDecrypted), decompSize, 1308672);
+            rawBlock = (0, _bufferToArraybuffer["default"])(rawBlock).slice(rawBlock.byteOffset, rawBlock.byteOffset + rawBlock.byteLength);
+          } else if (c0 === 2 && c1 === 0 && c2 === 0 && c3 === 0) {
+            rawBlock = _pako["default"].inflate(toU8(blockBufDecrypted));
+          }
+        }
 
-        if (rbCompType.toString('hex') === '01000000') {
-          // the header was need by lzo library, should append before real compressed data
-          var header = new ArrayBuffer([0xf0, decompSize]); // Note: if use lzo, here will LZO_E_OUTPUT_RUNOVER, so ,use mini lzo js
-
-          recordBlock = _lzoWrapper["default"].decompress(_common["default"].appendBuffer(header, blockBufDecrypted), decompSize, 1308672);
-          recordBlock = (0, _bufferToArraybuffer["default"])(recordBlock).slice(recordBlock.byteOffset, recordBlock.byteOffset + recordBlock.byteLength);
-        } else if (rbCompType.toString('hex') === '02000000') {
-          // zlib decompress
-          recordBlock = _pako["default"].inflate(toU8(blockBufDecrypted));
+        recordBlock = toU8(rawBlock);
+        (0, _assert["default"])(recordBlock.length === decompSize);
+        if (this._rbCache) {
+          if (this._rbCache.size >= 8) {
+            var oldest = this._rbCache.keys().next().value;
+            this._rbCache.delete(oldest);
+          }
+          this._rbCache.set(rbid, recordBlock);
         }
       }
 
-      recordBlock = new _bl["default"](recordBlock); // notice that adler32 return signed value
-      // TODO: ignore the checksum
-      // assert(adler32 == zlib.adler32(record_block) & 0xffffffff)
-
-      (0, _assert["default"])(recordBlock.length === decompSize);
       var recordStart = start - decompAccumulator;
-      var recordEnd = nextStart - decompAccumulator;
-      var data = recordBlock.slice(recordStart, recordEnd);
+      var recordEnd = Math.min(nextStart - decompAccumulator, recordBlock.length);
+      var data = recordBlock.subarray(recordStart, recordEnd);
+
+      if (returnRaw) {
+        return {
+          keyText: keyText,
+          definition: data.slice()
+        };
+      }
 
       if (this.ext === 'mdd') {
         return {
           keyText: keyText,
-          definition: BASE64ENCODER(data)
+          definition: BASE64ENCODER(Buffer.from(data.buffer, data.byteOffset, data.byteLength))
         };
       }
 
@@ -1126,64 +1079,33 @@ var MDictBase = /*#__PURE__*/function () {
     key: "_readBuffer",
     value: function _readBuffer(start, length) {
       if (this._buffer) {
-        // In-memory source: return an independent Buffer copy (same semantics
-        // as read-chunk) so all downstream consumers (pako inflate, bl,
-        // Buffer API: toString('base64') / readUInt32 / slice) receive a
-        // Buffer. common.newUint8Array handles Buffer offset/length slicing.
-        return Buffer.from(this._buffer.slice(start, start + length));
+        // Zero-copy subarray view on in-memory buffer (mobile WebView)
+        return this._buffer.subarray(start, start + length);
       }
-      // Desktop-only fallback: read from disk via lazy fs require.
-      // (Mobile always uses the in-memory _buffer path.)
+      // Desktop: keep a single read-only fd open until close()
       var fs = require("fs");
-      var fd = fs.openSync(this.fname, "r");
-      try {
-        var buf = Buffer.alloc(length);
-        var bytesRead = fs.readSync(fd, buf, 0, length, start);
-        return bytesRead === length ? buf : buf.slice(0, bytesRead);
-      } finally {
-        fs.closeSync(fd);
+      if (this._fd === null) {
+        this._fd = fs.openSync(this.fname, "r");
       }
-    } // store key to wordBuffer
-
+      var buf = Buffer.allocUnsafe(length);
+      var bytesRead = fs.readSync(this._fd, buf, 0, length, start);
+      return bytesRead === length ? buf : buf.subarray(0, bytesRead);
+    }
   }, {
-    key: "_keyToBuffer",
-    value: function _keyToBuffer() {
-      var _this = this;
-
-      var ruleKeyFn = function () {
-        var key = arguments.length > 0 && arguments[0] !== undefined ? arguments[0] : '';
-
-        if (_this._whetherStripKey) {
-          key = key.replace(_common["default"].REGEXP_STRIPKEY[_this.ext], '$1');
-        }
-
-        if (!_this._whetherKeyCaseSensitive) {
-          key = key.toLowerCase();
-        }
-
-        return key;
-      }.bind(this);
-
-      this.keyBuffer = new _wordBuffer.WordBuffer(undefined, ruleKeyFn);
-      var list = (0, _toConsumableArray2["default"])(this.keyList); // 排序之前记录下，每个单词的结束位置，因为排序之后顺序就乱了，buffer 里就不能再根据下一个单词判断了
-
-      list.map(function (v, i) {
-        if (list[i - 1]) {
-          list[i - 1].nextRecordStartOffset = v.recordStartOffset;
-        }
-      }); // 排序
-
-      list.sort(function (a, b) {
-        var aKey = ruleKeyFn(a.keyText);
-        var bKey = ruleKeyFn(b.keyText);
-        if (aKey > bKey) return 1;
-        if (aKey === bKey) return 0;
-        return -1;
-      });
-
-      for (var i = 0; i < list.length; i++) {
-        this.keyBuffer.insert(list[i].keyText, list[i].recordStartOffset, list[i].nextRecordStartOffset);
+    key: "close",
+    value: function close() {
+      if (this._fd !== null) {
+        try {
+          require("fs").closeSync(this._fd);
+        } catch (e) {}
+        this._fd = null;
       }
+      if (this._kbCache) this._kbCache.clear();
+      if (this._rbCache) this._rbCache.clear();
+      this._buffer = null;
+      this.keyList = [];
+      this.keyBlockInfoList = [];
+      this.recordBlockInfoList = [];
     }
   }]);
   return MDictBase;

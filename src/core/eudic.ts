@@ -257,15 +257,26 @@ export class EudicService {
 			}
 		}
 
-		return { added, failed, skipped: eudicWordSet.size, details };
+		const skippedCount = localWords.length - toSync.length;
+		return { added, failed, skipped: skippedCount, details };
 	}
 
-	/** 从欧路同步单词到本地（返回单词列表，由调用方合并入生词本） */
+	/** 从欧路同步全部单词到本地（分页拉全，不再受 100 词单页限制） */
 	async syncEudicToLocal(): Promise<SyncEudicToLocalResult> {
 		if (!this.isConfigured()) throw new Error("未配置欧路词典 API Token");
 
-		const words = await this.getWords(this.config().categoryId || "0");
-		return { imported: words.length, skipped: 0, words: words.map((w) => w.word) };
+		const categoryId = this.config().categoryId || "0";
+		const allWords: EudicWord[] = [];
+		let page = 0;
+		const pageSize = 100;
+		const MAX_PAGES = 200; // 防御死循环
+		while (page < MAX_PAGES) {
+			const batch = await this.getWords(categoryId, page, pageSize);
+			allWords.push(...batch);
+			if (batch.length < pageSize) break;
+			page++;
+		}
+		return { imported: allWords.length, skipped: 0, words: allWords.map((w) => w.word) };
 	}
 
 	/** 测试 API 连接：验证 token 并返回账户分类数 */

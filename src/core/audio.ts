@@ -34,24 +34,31 @@ export async function playMddAudio(
 	return false;
 }
 
-/** 播放单个音频 URL（http 在线音频或 blob URL 均可），3 秒超时兜底 */
-export function playAudioUrl(url: string): Promise<boolean> {
+/** 播放单个音频 URL（http 在线音频或 blob URL 均可）：仅在加载起播阶段做 4 秒超时，开播后不截断长发音 */
+export function playAudioUrl(url: string, revokeOnEnd = false): Promise<boolean> {
 	return new Promise<boolean>((resolve) => {
 		let settled = false;
+		let safetyTimer: number | null = null;
 		const finish = (v: boolean) => {
 			if (settled) return;
 			settled = true;
-			clearTimeout(timer);
-			if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+			window.clearTimeout(startTimer);
+			if (safetyTimer != null) window.clearTimeout(safetyTimer);
+			if (revokeOnEnd && url.startsWith("blob:")) URL.revokeObjectURL(url);
 			resolve(v);
 		};
-		const timer = window.setTimeout(() => finish(false), 3000);
+		const startTimer = window.setTimeout(() => finish(false), 4000);
 		try {
 			const audio = new Audio(url);
+			audio.onplaying = () => {
+				window.clearTimeout(startTimer);
+				// 播完兜底：最长等待 20 秒，避免个别 WebView 不触发 ended 事件导致永久挂起
+				safetyTimer = window.setTimeout(() => finish(true), 20000);
+			};
 			audio.onended = () => finish(true);
 			audio.onerror = () => finish(false);
 			audio.play().catch(() => finish(false));
-		} catch (e) {
+		} catch {
 			finish(false);
 		}
 	});

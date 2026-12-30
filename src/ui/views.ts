@@ -70,6 +70,12 @@ export class DictManagerView extends ItemView {
 
 	async onOpen(): Promise<void> {
 		this.render();
+		// 打开词典管理页时若尚未懒加载，则后台触发一次载入并刷新词条数（不阻塞首帧渲染）
+		if (this.plugin.settings.dictionaries.some((d) => d.enabled) && !this.plugin.loadedDicts.length) {
+			void this.plugin.ensureDictionariesLoaded().then(() => {
+				if (this.contentEl.isConnected) this.render();
+			});
+		}
 	}
 
 	async onClose(): Promise<void> {}
@@ -112,10 +118,15 @@ export class DictManagerView extends ItemView {
 			...(Object.keys(this.plugin.settings.online) as (keyof LinguaNexSettings["online"])[]).map(
 				(key) => {
 					const cfg = this.plugin.settings.online[key];
+					const nameMap: Record<string, string> = {
+						youdao: "有道词典（在线）",
+						freeDict: "Free Dictionary（在线）",
+						translate: "在线翻译（在线）",
+					};
 					return {
 						kind: "online" as const,
 						key,
-						name: key === "youdao" ? "有道词典（在线）" : "Free Dictionary（在线）",
+						name: nameMap[key] ?? String(key),
 						enabled: cfg.enabled,
 						priority: cfg.priority,
 						meta: onlineMeta[key] ?? "",
@@ -146,7 +157,9 @@ export class DictManagerView extends ItemView {
 							);
 							return loaded
 								? `${loaded.info.wordCount.toLocaleString()} 词条 · 载入 ${loaded.info.initMs}ms`
-								: "未加载";
+								: r.enabled
+									? "按需待加载（首次查词载入）"
+									: "已停用";
 						})()
 					: r.meta;
 				card.createDiv({ cls: "lx-shelf-meta", text: meta });
@@ -228,7 +241,8 @@ export class DictManagerView extends ItemView {
 			}
 		});
 		await this.plugin.saveSettings();
-		await this.plugin.reloadDictionaries();
+		// 仅调整优先级顺序无需重载磁盘上的大词典，直接重排源列表即可（0ms）
+		this.plugin.refreshSources();
 		this.render();
 	}
 
@@ -1182,6 +1196,10 @@ function makeDefPanel(
 		try {
 			if (source === "local") {
 				if (localHtml === undefined) {
+					if (!plugin.loadedDicts.length && plugin.settings.dictionaries.some((d) => d.enabled)) {
+						await plugin.ensureDictionariesLoaded();
+						if (my !== seq) return;
+					}
 					// 复用查词面板 buildDoc：内联 CSS、mdd 资源、发音按钮、中文隐藏开关
 					localHtml = plugin.lookupDocHtml(e.word) || null;
 				}

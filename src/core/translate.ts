@@ -100,6 +100,11 @@ async function myMemoryTranslate(text: string, from: string, to: string): Promis
 	}
 }
 
+/** 百度开放平台语种码映射（百度要求 zh 而非 zh-CN） */
+function toBaiduLang(lang: string): string {
+	return lang === "zh-CN" ? "zh" : lang;
+}
+
 /** 百度翻译开放平台（需 appid + secret；免费版有月度字符限额） */
 async function baiduTranslate(
 	text: string,
@@ -109,6 +114,8 @@ async function baiduTranslate(
 	secret: string,
 ): Promise<TranslateResult | null> {
 	if (!appid || !secret) return null;
+	const bFrom = toBaiduLang(from);
+	const bTo = toBaiduLang(to);
 	const salt = String(Date.now() + Math.floor(Math.random() * 10000));
 	const sign = md5(appid + text + salt + secret);
 	try {
@@ -116,7 +123,7 @@ async function baiduTranslate(
 			url:
 				"https://fanyi-api.baidu.com/api/trans/vip/translate?q=" +
 				encodeURIComponent(text) +
-				`&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&appid=${encodeURIComponent(appid)}&salt=${salt}&sign=${sign}`,
+				`&from=${encodeURIComponent(bFrom)}&to=${encodeURIComponent(bTo)}&appid=${encodeURIComponent(appid)}&salt=${salt}&sign=${sign}`,
 			method: "GET",
 			throw: false,
 		});

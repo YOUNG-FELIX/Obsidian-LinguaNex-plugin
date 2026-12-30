@@ -156,12 +156,20 @@ export interface ScheduleGroup {
 }
 
 export class VocabStore {
+	private cache = new Map<string, VocabEntry[]>();
+
 	constructor(
 		private vault: Vault,
 		private baseDir: string,
 		/** 旧版插件目录；仅用于首次搬迁，之后不再读写 */
 		private legacyDir = "",
 	) {}
+
+	/** 外部同步（如 Obsidian Sync / Git）改动生词本文件时清除内存缓存 */
+	invalidate(book?: string): void {
+		if (book) this.cache.delete(book);
+		else this.cache.clear();
+	}
 
 	private bookPath(book: string): string {
 		const safe = book.replace(/[\\/:*?"<>|]/g, "_");
@@ -225,6 +233,7 @@ export class VocabStore {
 	}
 
 	async deleteBook(name: string): Promise<void> {
+		this.cache.delete(name);
 		const p = this.bookPath(name);
 		if (await this.vault.adapter.exists(p)) {
 			await this.vault.adapter.remove(p);
@@ -236,20 +245,27 @@ export class VocabStore {
 		await this.deleteBook(oldName);
 		await this.createBook(newName);
 		if (entries.length) {
-			await this.vault.adapter.write(
-				this.bookPath(newName),
-				JSON.stringify(entries, null, 2),
-			);
+			await this.save(newName, entries);
+		} else {
+			this.cache.set(newName, []);
 		}
 		return true;
 	}
 
 	async entries(book: string): Promise<VocabEntry[]> {
+		const cached = this.cache.get(book);
+		if (cached) return cached;
 		const p = this.bookPath(book);
 		try {
-			if (!(await this.vault.adapter.exists(p))) return [];
+			if (!(await this.vault.adapter.exists(p))) {
+				this.cache.set(book, []);
+				return [];
+			}
 			const raw = await this.vault.adapter.read(p);
-			return JSON.parse(raw || "[]");
+			const parsed = JSON.parse(raw || "[]");
+			const list: VocabEntry[] = Array.isArray(parsed) ? parsed : [];
+			this.cache.set(book, list);
+			return list;
 		} catch {
 			return [];
 		}
@@ -258,7 +274,7 @@ export class VocabStore {
 	async add(book: string, entry: VocabEntry): Promise<void> {
 		// 添加生词时才确保目录存在（插件启用时未建目录的场景在此补齐）
 		await this.ensureBase();
-		const list = await this.entries(book);
+		const list = [...(await this.entries(book))];
 		const idx = list.findIndex((e) => e.word.toLowerCase() === entry.word.toLowerCase());
 		if (idx >= 0) {
 			list[idx] = { ...entry };
@@ -268,6 +284,28 @@ export class VocabStore {
 		await this.save(book, list);
 	}
 
+	/** 批量添加生词（只落盘一次，避免循环写 N 次磁盘） */
+	async addBatch(book: string, entriesToAdd: VocabEntry[]): Promise<{ added: number; skipped: number }> {
+		if (!entriesToAdd.length) return { added: 0, skipped: 0 };
+		await this.ensureBase();
+		const list = [...(await this.entries(book))];
+		const existing = new Set(list.map((e) => e.word.toLowerCase()));
+		let added = 0;
+		let skipped = 0;
+		for (const entry of entriesToAdd) {
+			const k = entry.word.toLowerCase();
+			if (existing.has(k)) {
+				skipped++;
+				continue;
+			}
+			existing.add(k);
+			list.push(entry);
+			added++;
+		}
+		if (added > 0) await this.save(book, list);
+		return { added, skipped };
+	}
+
 	async remove(book: string, word: string): Promise<void> {
 		const list = await this.entries(book);
 		const next = list.filter((e) => e.word.toLowerCase() !== word.toLowerCase());
@@ -275,7 +313,7 @@ export class VocabStore {
 	}
 
 	async update(book: string, word: string, patch: Partial<VocabEntry>): Promise<void> {
-		const list = await this.entries(book);
+		const list = [...(await this.entries(book))];
 		const idx = list.findIndex((e) => e.word.toLowerCase() === word.toLowerCase());
 		if (idx < 0) return;
 		list[idx] = { ...list[idx], ...patch };
@@ -293,7 +331,7 @@ export class VocabStore {
 	 * 调用方需先确保该单词已收藏（生词本中存在该词条）。
 	 */
 	async setNote(book: string, word: string, note: string): Promise<boolean> {
-		const list = await this.entries(book);
+		const list = [...(await this.entries(book))];
 		const idx = list.findIndex((e) => e.word.toLowerCase() === word.toLowerCase());
 		if (idx < 0) return false;
 		list[idx] = { ...list[idx], note };
@@ -391,6 +429,7 @@ export class VocabStore {
 
 	private async save(book: string, list: VocabEntry[]): Promise<void> {
 		await this.ensureBase();
+		this.cache.set(book, list);
 		await this.vault.adapter.write(this.bookPath(book), JSON.stringify(list, null, 2));
 	}
 }

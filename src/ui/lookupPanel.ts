@@ -82,6 +82,8 @@ export class LookupPanel {
 	private statusText: HTMLElement;
 	private scrollbarThumb: HTMLElement;
 	private scrollTimer: number | null = null;
+	private onFloatPointerMove: ((e: PointerEvent) => void) | null = null;
+	private onFloatPointerEnd: ((e: PointerEvent) => void) | null = null;
 	private divider: HTMLElement | null = null;
 	private aiHolder: HTMLElement | null = null;
 	private aiScroll: HTMLElement | null = null;
@@ -770,6 +772,8 @@ export class LookupPanel {
 				this.resizeState = null;
 			}
 		};
+		this.onFloatPointerMove = onPointerMove;
+		this.onFloatPointerEnd = onPointerEnd;
 		window.addEventListener("pointermove", onPointerMove);
 		window.addEventListener("pointerup", onPointerEnd);
 		window.addEventListener("pointercancel", onPointerEnd);
@@ -901,7 +905,7 @@ export class LookupPanel {
 		this.aiAbort?.abort();
 		this.aiAbort = null;
 
-		const s = this.sources.find((x) => x.id === this.activeSourceId);
+		let s = this.sources.find((x) => x.id === this.activeSourceId);
 		if (!s) {
 			this.setStatus("暂无可用解释源，请在设置中添加词典或开启 AI", 4000);
 			return;
@@ -914,8 +918,13 @@ export class LookupPanel {
 			await this.onlineQuery(s, w, pushHistory);
 			return;
 		}
-		const mdict = s.mdict;
-		if (!mdict || !mdict.isLoaded) {
+		if (!s.mdict || !s.mdict.isLoaded) {
+			this.setStatus("正在加载本地词典…", 0);
+			await this.plugin.ensureDictionariesLoaded();
+			s = this.sources.find((x) => x.id === this.activeSourceId);
+		}
+		const mdict = s?.mdict;
+		if (!s || !mdict || !mdict.isLoaded) {
 			this.setStatus("该词典尚未加载，请稍候或重新扫描", 4000);
 			return;
 		}
@@ -1818,14 +1827,19 @@ export class LookupPanel {
 					: this.currentOnline.audioBr || this.currentOnline.audioUs;
 			if (url && (await playAudioUrl(url))) return;
 		}
-		// 2) 当前词典 mdd 内置音频
+		// 2) 当前词典 mdd 内置音频（优先当前激活的本地词典，再兜底其余已加载本地词典）
 		if (audio.localEnabled) {
 			const soundPath = extractSoundPath(this.currentDoc);
 			if (soundPath) {
-				const s = this.sources.find(
-					(x) => !x.isAI && !x.isOnline && x.mdict,
+				const activeLocal = this.sources.find(
+					(x) => x.id === this.activeSourceId && !x.isAI && !x.isOnline && x.mdict,
 				);
-				if (s?.mdict && (await playMddAudio(s.mdict, soundPath))) return;
+				const ordered = activeLocal
+					? [activeLocal, ...this.sources.filter((x) => x !== activeLocal && !x.isAI && !x.isOnline && x.mdict)]
+					: this.sources.filter((x) => !x.isAI && !x.isOnline && x.mdict);
+				for (const s of ordered) {
+					if (s.mdict && (await playMddAudio(s.mdict, soundPath))) return;
+				}
 			}
 		}
 		// 3) 有道在线兜底：本地词典无声（大 mdd 被跳过等）时仍能发音
@@ -1879,21 +1893,37 @@ export class LookupPanel {
 	}
 
 	dispose(): void {
+		this.hide();
 		this.mdComp?.unload();
 		this.mdComp = null;
 		this.debugUnsub?.();
 		this.debugUnsub = null;
+		if (this.onFloatPointerMove) {
+			window.removeEventListener("pointermove", this.onFloatPointerMove);
+			this.onFloatPointerMove = null;
+		}
+		if (this.onFloatPointerEnd) {
+			window.removeEventListener("pointerup", this.onFloatPointerEnd);
+			window.removeEventListener("pointercancel", this.onFloatPointerEnd);
+			this.onFloatPointerEnd = null;
+		}
 		if (window.visualViewport) {
 			window.visualViewport.removeEventListener("resize", this.onVvResizeEv);
 			window.visualViewport.removeEventListener("scroll", this.onVvScrollEv);
 		}
 		window.removeEventListener("resize", this.onWinResizeEv);
+		document.removeEventListener("mousedown", this.closeSourceSwitch, true);
 		this.stopKbPoll();
 		this.stopNoteMarquee();
+		if (this.scrollTimer != null) {
+			window.clearTimeout(this.scrollTimer);
+			this.scrollTimer = null;
+		}
 		if (this.statusClearTimer != null) {
 			window.clearTimeout(this.statusClearTimer);
 			this.statusClearTimer = null;
 		}
+		this.backdrop.detach();
 		this.root.detach();
 	}
 }

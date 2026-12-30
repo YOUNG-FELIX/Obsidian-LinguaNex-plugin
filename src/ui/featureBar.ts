@@ -16,6 +16,8 @@ export class FeatureBar {
 	/** 自动查词去重：同一单词在窗口内不重复弹出 */
 	private lastAutoWord = "";
 	private lastAutoTs = 0;
+	private selTimer: number | null = null;
+	private onScroll = (): void => this.hide();
 
 	constructor(private plugin: LinguaNexPlugin) {
 		this.bar = document.body.createDiv({ cls: "lingua-nex-fbar" });
@@ -49,14 +51,18 @@ export class FeatureBar {
 			await this.plugin.favWord(w);
 			this.hide();
 		});
-		document.addEventListener("scroll", () => this.hide(), true);
+		document.addEventListener("scroll", this.onScroll, true);
 	}
 
 	/** 选区变化入口（由 main.ts 的全局 selectionchange 监听调用，与实例创建解耦） */
 	onSelectionChanged(): void {
 		// 工具条或「选中自动查词」任一开启才处理：autoLookup 不依赖工具条开关
 		if (!this.enabled && !this.plugin.settings.lookup.autoLookup) return;
-		window.setTimeout(() => this.maybeShow(), 20);
+		if (this.selTimer != null) window.clearTimeout(this.selTimer);
+		this.selTimer = window.setTimeout(() => {
+			this.selTimer = null;
+			this.maybeShow();
+		}, 25);
 	}
 
 	/**
@@ -124,6 +130,11 @@ export class FeatureBar {
 	}
 
 	dispose(): void {
+		if (this.selTimer != null) {
+			window.clearTimeout(this.selTimer);
+			this.selTimer = null;
+		}
+		document.removeEventListener("scroll", this.onScroll, true);
 		this.bar.detach();
 	}
 }

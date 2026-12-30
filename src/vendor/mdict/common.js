@@ -9,8 +9,6 @@ exports["default"] = void 0;
 
 var _bl = _interopRequireDefault(require("../polyfills/bl"));
 
-var _xmldom = require("@xmldom/xmldom");
-
 var _ripemd = _interopRequireDefault(require("./ripemd128"));
 
 // 不使用第三方，直接使用 v8 自带 TextDecoder，降低内存占用
@@ -98,20 +96,28 @@ function levenshtein_distance(a, b) {
  */
 
 
+function decodeXmlEntities(str) {
+  if (!str || str.indexOf('&') < 0) return str;
+  return str
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&#x([0-9a-fA-F]+);/g, function (_, hex) { return String.fromCodePoint(parseInt(hex, 16)); })
+    .replace(/&#([0-9]+);/g, function (_, dec) { return String.fromCodePoint(parseInt(dec, 10)); })
+    .replace(/&amp;/g, '&');
+}
+
 function parseHeader(header_text) {
-  var doc = new _xmldom.DOMParser().parseFromString(header_text, 'text/xml');
   var header_attr = {};
-  var elem = doc.getElementsByTagName('Dictionary')[0];
-
-  if (!elem) {
-    elem = doc.getElementsByTagName('Library_Data')[0]; // eslint_disable_prefer_destructing
+  if (!header_text) return header_attr;
+  var tagMatch = header_text.match(/<(?:Dictionary|Library_Data)\b([^>]*?)\/?>/i);
+  var attrStr = tagMatch ? tagMatch[1] : header_text;
+  var attrRe = /([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  var m;
+  while ((m = attrRe.exec(attrStr)) !== null) {
+    header_attr[m[1]] = decodeXmlEntities(m[2] !== undefined ? m[2] : (m[3] || ''));
   }
-
-  for (var i = 0, item; i < elem.attributes.length; i++) {
-    item = elem.attributes[i];
-    header_attr[item.nodeName] = item.nodeValue;
-  }
-
   return header_attr;
 }
 /**
@@ -309,6 +315,10 @@ function wordCompare(word1, word2) {
     }
   } // case5: `Hello` and `Hellocat`
 
+
+  if (word1.length === word2.length) {
+    return 0;
+  }
 
   return word1.length < word2.length ? -1 : 1;
 } // if this.header.KeyCaseSensitive = YES,
