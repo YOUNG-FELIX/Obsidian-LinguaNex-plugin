@@ -139,7 +139,7 @@ export class LookupPanel {
 		// 内联 display:none 兜底：插件样式表在 Obsidian 启动时可能晚于构造就绪，
 		// 若仅依赖 CSS 隐藏，首帧会以无样式状态渲染出顶部内容块（启动闪一下）。
 		// 内联样式不依赖 CSS 注入时序，显示前清除即可。
-		this.root.style.setProperty("display", "none");
+		this.root.setCssStyles({ display: "none" });
 		// 顶部仅保留 header（插件名/输入框/关闭钮）：悬浮形态常驻吸顶不收起；词典 Tab 已移入内容滚动区顶部随内容上走
 		this.topEl = this.root.createDiv({ cls: "lx-top" });
 		const topEl = this.topEl;
@@ -348,8 +348,7 @@ export class LookupPanel {
 				"padding:6px 8px;border-radius:8px;width:min(320px,88vw);box-sizing:border-box;";
 			// 实时指标行（只读）
 			this.debugMetricsEl = this.debugEl.createDiv();
-			this.debugMetricsEl.style.cssText =
-				"white-space:pre;pointer-events:none;margin-bottom:4px;";
+			this.debugMetricsEl.setCssStyles({ whiteSpace: "pre", pointerEvents: "none", marginBottom: "4px" });
 			// 日志区：固定高度、可滚动、可选择复制；仅内存不落盘
 			const logBox = this.debugEl.createDiv();
 			logBox.style.cssText =
@@ -531,7 +530,7 @@ export class LookupPanel {
 		this.saveFocus();
 		this.shown = true;
 		document.body.addClass("lingua-nex-panel-open");
-		this.root.style.setProperty("display", "");
+		this.root.setCssStyles({ display: "" });
 		this.backdrop.addClass("shown");
 		this.root.addClass("shown");
 		// 高度内容自适应：初始为紧凑自然高度（无内容不撑满），查词/查 AI 后由内容自然撑大，
@@ -553,7 +552,7 @@ export class LookupPanel {
 		this.shown = true;
 		document.body.addClass("lingua-nex-panel-open");
 		// 悬浮窗不显示暗色遮罩（透明背景正常悬浮），即使此前抽屉形态残留遮罩也一并清除
-		this.root.style.setProperty("display", "");
+		this.root.setCssStyles({ display: "" });
 		this.backdrop.removeClass("shown");
 		this.root.addClass("shown");
 		this.root.addClass("lx-floating");
@@ -593,7 +592,7 @@ export class LookupPanel {
 		this.saveFocus();
 		this.shown = true;
 		document.body.addClass("lingua-nex-panel-open");
-		this.root.style.setProperty("display", "");
+		this.root.setCssStyles({ display: "" });
 		this.backdrop.removeClass("shown");
 		this.root.addClass("shown");
 		this.root.addClass("lx-floating");
@@ -798,7 +797,7 @@ export class LookupPanel {
 		this.backdrop.removeClass("shown");
 		this.root.removeClass("shown");
 		// 恢复内联 display:none 兜底，与构造时一致：即使样式表异常面板也绝不可见
-		this.root.style.setProperty("display", "none");
+		this.root.setCssStyles({ display: "none" });
 		// 清除悬浮形态，回到贴顶抽屉默认样式
 		this.root.removeClass("lx-floating");
 		this.floatClose.removeClass("shown");
@@ -1282,8 +1281,8 @@ export class LookupPanel {
 		const sh = el.scrollHeight;
 		const ch = el.clientHeight;
 		if (sh <= ch) {
-			this.scrollbarThumb.style.setProperty("height", "0%");
-			this.scrollbarThumb.style.setProperty("top", "0%");
+			this.scrollbarThumb.setCssStyles({ height: "0%" });
+			this.scrollbarThumb.setCssStyles({ top: "0%" });
 			return;
 		}
 		const ratio = ch / sh;
@@ -1484,8 +1483,8 @@ export class LookupPanel {
 	private autoGrowNote(): void {
 		const el = this.noteInput;
 		if (!el) return;
-		el.style.height = "auto";
-		el.style.height = `${Math.min(el.scrollHeight, 66)}px`;
+		el.setCssStyles({ height: "auto" });
+		el.setCssStyles({ height: `${Math.min(el.scrollHeight, 66)}px` });
 	}
 
 	/** 保存笔记：只对已收藏单词落盘，未收藏仅提示 */

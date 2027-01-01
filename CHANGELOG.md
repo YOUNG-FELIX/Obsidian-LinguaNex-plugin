@@ -1,5 +1,9 @@
 # 更新日志 / Changelog
 
+## 0.12.1
+
+- 修复 Obsidian 社区目录审核 Error：设置标题去掉插件名、静态样式赋值改用 setCssStyles、eslint 禁用注释补说明。
+
 ## 0.12.0
 
 ### 性能与启动架构重构

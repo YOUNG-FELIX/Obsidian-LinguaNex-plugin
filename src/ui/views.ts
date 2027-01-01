@@ -881,8 +881,8 @@ export class VocabReviewView extends ItemView {
 			attr: { type: "date" },
 		});
 		const shrinkInput = (): void => {
-			dateInput.style.width = "";
-			dateInput.style.opacity = "";
+			dateInput.setCssStyles({ width: "" });
+			dateInput.setCssStyles({ opacity: "" });
 		};
 		monthLabel.addEventListener("click", () => {
 			dateInput.value = `${year}-${String(month + 1).padStart(2, "0")}-01`;
@@ -890,8 +890,8 @@ export class VocabReviewView extends ItemView {
 				dateInput.showPicker();
 			} catch {
 				// WebView 不支持 showPicker：临时展开输入框让用户手动点开
-				dateInput.style.width = "140px";
-				dateInput.style.opacity = "1";
+				dateInput.setCssStyles({ width: "140px" });
+				dateInput.setCssStyles({ opacity: "1" });
 				dateInput.focus();
 			}
 		});
@@ -922,11 +922,11 @@ export class VocabReviewView extends ItemView {
 		this.heatmapPopover?.remove();
 		const popover = document.createElement("div");
 		popover.addClass("lx-hm-popover");
-		popover.style.display = "none";
+		popover.setCssStyles({ display: "none" });
 		document.body.appendChild(popover);
 		this.heatmapPopover = popover;
 		const closePopover = (): void => {
-			popover.style.display = "none";
+			popover.setCssStyles({ display: "none" });
 			popover.empty();
 			anchorCell = null;
 		};
@@ -1036,7 +1036,7 @@ export class VocabReviewView extends ItemView {
 						closePopover();
 						anchorCell = cell;
 						this.renderDayPopover(popover, dateStr, stats);
-						popover.style.display = "";
+						popover.setCssStyles({ display: "" });
 						positionPopover();
 					});
 				} else {
@@ -1365,8 +1365,8 @@ function makeNoteBox(
 		ta.value = note;
 		// 编辑框同样最多约 3 行，超出内部滚动，不撑高卡片
 		ta.addEventListener("input", () => {
-			ta.style.height = "auto";
-			ta.style.height = `${Math.min(ta.scrollHeight, 66)}px`;
+			ta.setCssStyles({ height: "auto" });
+			ta.setCssStyles({ height: `${Math.min(ta.scrollHeight, 66)}px` });
 		});
 		const ops = editWrap.createDiv({ cls: "lx-note-ops" });
 		const save = ops.createEl("button", { cls: "lx-note-op primary", text: "保存" });

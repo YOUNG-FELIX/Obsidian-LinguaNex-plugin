@@ -36,7 +36,7 @@ function resolveDesktopFullPath(vault: Vault, relOrAbsPath: string): string | nu
 					: null;
 		if (!full) return null;
 		// 校验文件可读后再走 fs 路径，否则退回 vault.adapter.readBinary
-		// eslint-disable-next-line @typescript-eslint/no-var-requires
+		// eslint-disable-next-line @typescript-eslint/no-var-requires -- desktop-only fs access to check dictionary file readability, guarded by caller
 		const fs = require("fs");
 		if (fs.existsSync(full)) return full;
 		return null;

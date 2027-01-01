@@ -250,7 +250,7 @@ export class LinguaNexSettingTab extends PluginSettingTab {
 		const { containerEl } = this;
 		containerEl.empty();
 
-		new Setting(containerEl).setName("LinguaNex 词典").setHeading();
+		new Setting(containerEl).setName("词典").setHeading();
 
 		new Setting(containerEl)
 			.setName("添加词典目录")
@@ -1378,7 +1378,7 @@ export class PresetNameModal extends Modal {
 			cls: "lx-input",
 			attr: { placeholder: "预设名称，如：我的中转站", spellcheck: "false" },
 		});
-		input.style.width = "100%";
+		input.setCssStyles({ width: "100%" });
 		const ops = box.createDiv({ cls: "lx-confirm-ops" });
 		const ok = ops.createEl("button", { cls: "mod-cta", text: "保存" });
 		const submit = (): void => {
